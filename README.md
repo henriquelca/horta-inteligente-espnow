@@ -51,11 +51,42 @@ Gateway A com `#define ACEITAR_DIRETO 0`. Assim ele só aceita mensagens com `ho
 | `v1` | Luminosidade recebida pela planta (%) | LDR (módulo ou LDR + resistor 10k) | saída analógica → **GPIO 34**, VCC 3,3 V |
 | `v2` | Altura da planta (cm) = `ALTURA_SENSOR_CM` − distância | Ultrassom HC-SR04, preso acima do vaso apontando para baixo | TRIG → **GPIO 5**, ECHO → **GPIO 18** (com divisor 1k/2k se for HC-SR04 de 5 V), VCC 5 V (VIN) |
 
-- **Por enquanto está em modo simulado** (`#define TIPO_SENSOR SENSOR_SIMULADO`): a luz sobe e desce num "dia" de 10 min
-  e a planta "cresce" 0,2 cm/min a partir de 8 cm. Serve para validar toda a comunicação sem ligar sensor nenhum.
-- Para usar os sensores de verdade: `SENSOR_REAL`, e meça com régua a distância do ultrassom até a terra do vaso → `ALTURA_SENSOR_CM`.
+- **O padrão agora é `SENSOR_REAL`** (lê o LDR e o HC-SR04). Para voltar aos dados mockados, sem nada ligado:
+  `#define TIPO_SENSOR SENSOR_SIMULADO`.
+- Meça com régua a distância do ultrassom até a terra do vaso e coloque em `ALTURA_SENSOR_CM` (padrão 50 cm).
 - Se a luz aparecer invertida (mais luz = número menor), mude `LDR_INVERTIDO` para 1.
 - O LDR tem que ficar num pino do ADC1 (32 a 39): o ADC2 não funciona enquanto o rádio (ESP-NOW) está ligado.
+- Leituras do ultrassom fora de 2–400 cm são descartadas; sem eco válido, o sensor repete a última altura boa
+  (ou manda `null` se nunca leu nada) e avisa no Monitor Serial.
+
+### Testando os sensores reais (só o nó sensor + USB, Monitor Serial a 115200)
+Cada linha mostra o valor enviado e, entre colchetes, o valor **bruto** para calibrar:
+```
+cont=12 luz=63.4% altura=17.2cm  [LDR bruto=2596  distancia=32.8cm]  (tx ok=11 erro=0)
+```
+1. **LDR:** tampe com o dedo → `luz` tem que cair; lanterna do celular → tem que subir. Se for ao contrário, `LDR_INVERTIDO 1`.
+   `LDR bruto` sempre 0 ou sempre 4095 = fio solto ou ligado no pino errado.
+2. **Ultrassom:** aponte para a mesa e mova a mão a 10, 20, 30 cm conferindo `distancia` com uma régua (erro de ~1 cm é normal).
+   `[AVISO] Ultrassom sem eco válido` toda hora = confira TRIG/ECHO trocados, o divisor de tensão no ECHO e o VCC em **VIN (5 V)**.
+3. **Altura:** com o sensor no suporte sobre o vaso **sem planta**, `altura` deve dar ~0 cm. Se não der, ajuste `ALTURA_SENSOR_CM`
+   para o valor de `distancia` que aparecer.
+
+## 3.1 LEDs
+**LED externo (todas as placas):** GPIO 23 → resistor 220–330 Ω → perna longa (+) do LED; perna curta (−) no GND.
+
+| Placa | 2 piscadas = recebeu | 1 piscada = enviou |
+|---|---|---|
+| Sensor | — | mandou a leitura em broadcast |
+| Repetidor | mensagem nova do sensor | retransmitiu |
+| Gateway A | mensagem nova via ESP-NOW (sem duplicatas) | repassou ao B pela UART |
+| Gateway B | linha JSON válida vinda do A | publicou no broker |
+
+No repetidor e nos gateways cada mensagem aparece como *piscada-piscada … piscada* (~0,8 s). No teste de estresse
+(uma mensagem a cada 100–200 ms) o LED não acompanha e parte das piscadas é pulada de propósito, para não travar a rede.
+
+**LED azul da placa (GPIO 2), continua como antes:** sensor e repetidor dão uma piscada curta a cada envio e uma longa
+quando há erro; o Gateway B fica **aceso fixo** quando está conectado, **pisca rápido** sem Wi-Fi e **pisca devagar**
+sem broker. É ele que atende o "LED local" e o "sinalizar via LED a queda" do PDF.
 
 ## 4. Gateway (2 ESP32)
 Ligação: **A.GPIO17 (TX) → B.GPIO16 (RX)**, **A.GPIO16 (RX) ← B.GPIO17 (TX)**, **GND ↔ GND**.

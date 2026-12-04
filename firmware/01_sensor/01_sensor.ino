@@ -6,6 +6,10 @@
  * Repetidor ou Gateway A por perto recebe (rede "mesh" por inundação / flooding).
  * O campo "id" de cada mensagem é o MAC deste sensor, então dá para saber de onde ela veio.
  *
+ * FORMATO DA MENSAGEM (igual ao exemplo do PDF, como TEXTO JSON, comum a toda a turma):
+ *   {"id":"24:0A:C4:00:01:10","cont":144,"v1":32.40,"v2":55.50,"hop":0}
+ * Texto em vez de struct binária: qualquer equipe lê, independente dos tipos em C.
+ *
  * MODOS
  *  - Normal: envia 1 mensagem a cada INTERVALO_NORMAL_MS (2 s).
  *  - Teste de estresse: aperte o botão BOOT (GPIO 0). O contador volta para 1 e
@@ -47,28 +51,73 @@ uint8_t MAC_BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 //   SENSOR_SIMULADO -> dados mockados (luz variando e planta "crescendo") para testar a rede
 #define SENSOR_REAL      1
 #define SENSOR_SIMULADO  2
-#define TIPO_SENSOR      SENSOR_SIMULADO   // por enquanto: dados mockados
+#define TIPO_SENSOR      SENSOR_REAL       // SENSOR_SIMULADO = dados mockados (sem nada ligado)
 
 #define PINO_LDR          34     // tem que ser pino do ADC1 (32-39): o ADC2 não funciona com o rádio ligado
 #define LDR_INVERTIDO     0      // 1 se o valor CAI quando tem mais luz (comum em módulos LDR com saída AO)
 #define PINO_TRIG         5
 #define PINO_ECHO         18     // HC-SR04 de 5 V: use divisor de tensão no ECHO (ex.: 1k + 2k) -> 3,3 V
 #define ALTURA_SENSOR_CM  50.0   // distância do sensor de ultrassom até a TERRA do vaso (meça com régua)
+#define DIST_MIN_CM       2.0    // o HC-SR04 não mede abaixo de ~2 cm
+#define DIST_MAX_CM       400.0  // nem acima de ~4 m: fora disso a leitura é descartada
 // ==================================================================
 
 
 
-// Payload: id (MAC), contador, ValorLido1, ValorLido2, hop
-// IGUAL em sensor, repetidor e gateway A.
-typedef struct __attribute__((packed)) {
-  uint8_t  id[6];
-  uint32_t cont;
-  float    v1;
-  float    v2;
-  uint8_t  hop;
-} Mensagem;
+// Payload em TEXTO JSON: {"id":"<MAC>","cont":N,"v1":X,"v2":Y,"hop":0}
+// (máx. 250 bytes, limite do ESP-NOW; a nossa mensagem tem ~70)
+char meuId[18];   // "88:57:21:8E:10:F0"
 
-Mensagem msg;
+// float -> texto JSON válido (NaN vira null)
+void numJson(char *dst, size_t n, float v) {
+  if (isnan(v) || isinf(v)) snprintf(dst, n, "null");
+  else snprintf(dst, n, "%.2f", v);
+}
+
+// ------------- LED EXTERNO: 1 piscada = ENVIOU, 2 piscadas = RECEBEU -------------
+// Ligação: GPIO 23 -> resistor 220~330 ohm -> perna longa (+) do LED; perna curta (-) no GND.
+// Não bloqueia: os padrões entram numa fila curta e são tocados no loop(). Se chegar
+// mensagem mais rápido do que dá para piscar (ex.: teste de estresse), o excesso é ignorado.
+#define PINO_LED_EXT   23
+#define EXT_ON_MS      80     // tempo aceso de cada piscada
+#define EXT_OFF_MS     150    // intervalo entre as piscadas de um mesmo padrão
+#define EXT_PAUSA_MS   400    // pausa depois de cada padrão (separa "1" de "2")
+#define EXT_FILA       4
+uint8_t  extFila[EXT_FILA];
+uint8_t  extIni = 0, extQtd = 0, extRestam = 0;
+bool     extAceso = false, extOcupado = false;
+uint32_t extProx = 0;
+
+void ledExterno(uint8_t vezes) {        // chame só a partir do loop()
+  if (extQtd >= EXT_FILA) return;       // fila cheia: ignora
+  extFila[(extIni + extQtd) % EXT_FILA] = vezes;
+  extQtd++;
+}
+
+void cuidarLedExterno() {
+  uint32_t agora = millis();
+  if (extOcupado && (int32_t)(agora - extProx) < 0) return;
+  if (extAceso) {                        // fim do "aceso"
+    digitalWrite(PINO_LED_EXT, LOW);
+    extAceso = false;
+    extRestam--;
+    extProx = agora + (extRestam ? EXT_OFF_MS : EXT_PAUSA_MS);
+    return;
+  }
+  if (!extRestam) {                      // padrão anterior terminou
+    extOcupado = false;
+    if (!extQtd) return;
+    extRestam = extFila[extIni];
+    extIni = (extIni + 1) % EXT_FILA;
+    extQtd--;
+    extOcupado = true;
+  }
+  digitalWrite(PINO_LED_EXT, HIGH);
+  extAceso = true;
+  extProx = agora + EXT_ON_MS;
+}
+// ----------------------------------------------------------------------------------
+
 uint32_t contador = 0;
 
 // Teste de estresse
@@ -87,11 +136,14 @@ uint32_t ledApagarEm = 0;
 // ----------------------- leitura do sensor -----------------------
 float ultimoV1 = NAN, ultimoV2 = NAN;
 uint32_t ultimaLeituraMs = 0;
+int   ultimoLdrBruto = -1;        // 0..4095, só para calibração no Monitor Serial
+float ultimaDistanciaCm = NAN;    // distância crua do ultrassom
 
 #if TIPO_SENSOR == SENSOR_REAL
 float lerLuzPercentual() {
   uint32_t soma = 0;
   for (int i = 0; i < 8; i++) soma += analogRead(PINO_LDR);   // média de 8 leituras
+  ultimoLdrBruto = soma / 8;
   float pct = 100.0 * (soma / 8.0) / 4095.0;
   return LDR_INVERTIDO ? 100.0 - pct : pct;
 }
@@ -104,7 +156,8 @@ float lerDistanciaCm() {
     digitalWrite(PINO_TRIG, HIGH); delayMicroseconds(10);
     digitalWrite(PINO_TRIG, LOW);
     unsigned long us = pulseIn(PINO_ECHO, HIGH, 30000);   // até ~5 m
-    if (us > 0) leituras[n++] = us * 0.0343 / 2.0;
+    float cm = us * 0.0343 / 2.0;           // som a ~343 m/s, ida e volta
+    if (us > 0 && cm >= DIST_MIN_CM && cm <= DIST_MAX_CM) leituras[n++] = cm;
     delay(20);
   }
   if (n == 0) return NAN;
@@ -122,7 +175,9 @@ void lerSensores(float &v1, float &v2) {
     ultimaLeituraMs = millis();
     ultimoV1 = lerLuzPercentual();
     float d = lerDistanciaCm();
-    if (isnan(d)) Serial.println("[AVISO] Ultrassom sem eco (confira ligação/alcance)");
+    ultimaDistanciaCm = d;
+    // Sem eco válido: mantém a última altura boa (se nunca houve, vai null no JSON).
+    if (isnan(d)) Serial.println("[AVISO] Ultrassom sem eco válido (confira ligação, divisor no ECHO e alcance)");
     else          ultimoV2 = max(0.0f, (float)(ALTURA_SENSOR_CM - d));
   }
 #else
@@ -148,21 +203,25 @@ void aoEnviar(const uint8_t *mac, esp_now_send_status_t status) {
 
 void enviar() {
   contador++;
-  msg.cont = contador;
   float v1, v2;
   lerSensores(v1, v2);
-  msg.v1 = v1;
-  msg.v2 = v2;
-  msg.hop = 0;
-  esp_err_t r = esp_now_send(MAC_BROADCAST, (uint8_t *)&msg, sizeof(msg));
+  char a[16], b[16], txt[128];
+  numJson(a, sizeof(a), v1);
+  numJson(b, sizeof(b), v2);
+  int n = snprintf(txt, sizeof(txt), "{\"id\":\"%s\",\"cont\":%lu,\"v1\":%s,\"v2\":%s,\"hop\":0}",
+                   meuId, (unsigned long)contador, a, b);
+  esp_err_t r = esp_now_send(MAC_BROADCAST, (uint8_t *)txt, n);
+  if (r == ESP_OK) ledExterno(1);   // enviou
   if (r != ESP_OK) {
     ackFalha++;
     ultimoStatus = 1;
   }
   if (!emTeste || contador % 50 == 0) {
-    Serial.printf("cont=%lu v1=%.2f v2=%.2f  (tx ok=%lu erro=%lu)\n",
-                  (unsigned long)msg.cont, msg.v1, msg.v2,
-                  (unsigned long)ackOk, (unsigned long)ackFalha);
+    Serial.printf("%s  luz=%.1f%% altura=%.1fcm", txt, v1, v2);
+#if TIPO_SENSOR == SENSOR_REAL
+    Serial.printf("  [LDR bruto=%d  distancia=%.1fcm]", ultimoLdrBruto, ultimaDistanciaCm);
+#endif
+    Serial.printf("  (tx ok=%lu erro=%lu)\n", (unsigned long)ackOk, (unsigned long)ackFalha);
   }
 }
 
@@ -181,6 +240,7 @@ void iniciarTeste() {
 void setup() {
   Serial.begin(115200);
   pinMode(PINO_LED, OUTPUT);
+  pinMode(PINO_LED_EXT, OUTPUT);
   pinMode(PINO_BOTAO, INPUT_PULLUP);
   randomSeed(esp_random());
 
@@ -210,14 +270,16 @@ void setup() {
     Serial.println("Erro ao adicionar o endereço de broadcast como peer");
   }
 
-  esp_read_mac(msg.id, ESP_MAC_WIFI_STA);   // id da mensagem = MAC deste sensor
-  Serial.printf("\nSENSOR pronto. Meu MAC (id): %02X:%02X:%02X:%02X:%02X:%02X\n",
-                msg.id[0], msg.id[1], msg.id[2], msg.id[3], msg.id[4], msg.id[5]);
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);   // id da mensagem = MAC deste sensor
+  snprintf(meuId, sizeof(meuId), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  Serial.printf("\nSENSOR pronto. Meu MAC (id): %s\n", meuId);
   Serial.printf("Enviando em BROADCAST no canal %d (sem MAC de destino)\n", CANAL_ESPNOW);
   Serial.println("Aperte BOOT para iniciar o teste de estresse.");
 }
 
 void loop() {
+  cuidarLedExterno();
   uint32_t agora = millis();
 
   // Botão BOOT inicia uma rodada de teste (com debounce simples)

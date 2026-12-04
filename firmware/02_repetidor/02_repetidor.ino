@@ -1,59 +1,109 @@
 /*
  * 02 - NÓ REPETIDOR  (ESP32 DOIT Devkit V1)
  * -----------------------------------------
- * Repetidor de MESH POR INUNDAÇÃO (flooding) em ESP-NOW broadcast.
+ * Repetidor de MESH POR INUNDAÇÃO (flooding) em ESP-NOW broadcast, compartilhado
+ * com a turma: repassa as mensagens de QUALQUER equipe, não só as nossas.
  * Não precisa saber o MAC de ninguém:
  *   1. ouve tudo o que chega em broadcast no canal CANAL_ESPNOW;
- *   2. ignora mensagens que já viu (chave = id do sensor + cont);
- *   3. ignora mensagens que já deram MAX_SALTOS saltos;
- *   4. soma 1 no "hop" e retransmite em broadcast.
- * Os demais campos (id = MAC do sensor de origem, cont, v1, v2) seguem intactos.
- * Pode haver quantos repetidores quiser: cada um repassa cada mensagem só uma vez.
+ *   2. lê a mensagem como TEXTO JSON (formato do PDF):
+ *        {"id":"24:0A:C4:00:01:10","cont":144,"v1":32.4,"v2":55.5,"hop":0}
+ *   3. ignora mensagens que já viu (chave = id + cont);
+ *   4. ignora mensagens que já deram MAX_SALTOS saltos;
+ *   5. soma 1 no "hop" e retransmite em broadcast.
+ * Os demais campos (e qualquer campo extra que outra equipe mande) seguem intactos.
+ * O que não for JSON com "id" e "cont" é descartado (não dá para evitar loop sem eles).
  *
  * LED (GPIO 2): piscada curta = retransmitiu; piscada longa = erro ao transmitir.
  * (Em broadcast não existe confirmação de recebimento.)
+ *
+ * Biblioteca: ArduinoJson 7.x (Benoit Blanchon)
  */
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_mac.h>
+#include <ArduinoJson.h>
 
 // ===================== CONFIGURAÇÃO DA EQUIPE =====================
-#define CANAL_ESPNOW  1      // mesmo canal em TODOS os nós ESP-NOW
+#define CANAL_ESPNOW  1      // mesmo canal em TODOS os nós ESP-NOW (da turma toda)
 #define MAX_SALTOS    4      // mensagens com hop >= isso não são mais repassadas
 #define PINO_LED      2
 // ==================================================================
 
+#define TAM_MAX  250         // limite de payload do ESP-NOW
 uint8_t MAC_BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-typedef struct __attribute__((packed)) {
-  uint8_t  id[6];
-  uint32_t cont;
-  float    v1;
-  float    v2;
-  uint8_t  hop;
-} Mensagem;
+typedef struct {
+  uint16_t len;
+  char     txt[TAM_MAX + 1];
+} Pacote;
+
+// ------------- LED EXTERNO: 1 piscada = ENVIOU, 2 piscadas = RECEBEU -------------
+// Ligação: GPIO 23 -> resistor 220~330 ohm -> perna longa (+) do LED; perna curta (-) no GND.
+// Não bloqueia: os padrões entram numa fila curta e são tocados no loop(). Se chegar
+// mensagem mais rápido do que dá para piscar (ex.: teste de estresse), o excesso é ignorado.
+#define PINO_LED_EXT   23
+#define EXT_ON_MS      80     // tempo aceso de cada piscada
+#define EXT_OFF_MS     150    // intervalo entre as piscadas de um mesmo padrão
+#define EXT_PAUSA_MS   400    // pausa depois de cada padrão (separa "1" de "2")
+#define EXT_FILA       4
+uint8_t  extFila[EXT_FILA];
+uint8_t  extIni = 0, extQtd = 0, extRestam = 0;
+bool     extAceso = false, extOcupado = false;
+uint32_t extProx = 0;
+
+void ledExterno(uint8_t vezes) {        // chame só a partir do loop()
+  if (extQtd >= EXT_FILA) return;       // fila cheia: ignora
+  extFila[(extIni + extQtd) % EXT_FILA] = vezes;
+  extQtd++;
+}
+
+void cuidarLedExterno() {
+  uint32_t agora = millis();
+  if (extOcupado && (int32_t)(agora - extProx) < 0) return;
+  if (extAceso) {                        // fim do "aceso"
+    digitalWrite(PINO_LED_EXT, LOW);
+    extAceso = false;
+    extRestam--;
+    extProx = agora + (extRestam ? EXT_OFF_MS : EXT_PAUSA_MS);
+    return;
+  }
+  if (!extRestam) {                      // padrão anterior terminou
+    extOcupado = false;
+    if (!extQtd) return;
+    extRestam = extFila[extIni];
+    extIni = (extIni + 1) % EXT_FILA;
+    extQtd--;
+    extOcupado = true;
+  }
+  digitalWrite(PINO_LED_EXT, HIGH);
+  extAceso = true;
+  extProx = agora + EXT_ON_MS;
+}
+// ----------------------------------------------------------------------------------
 
 // ---------- memória de mensagens já vistas (evita loop infinito) ----------
-// Guarda as últimas CACHE_N mensagens por CACHE_VALIDADE_MS. As cópias
-// repetidas chegam em milissegundos, então 5 s é folga de sobra; e o contador
-// do sensor só volta a 1 depois de muito mais tempo que isso.
-#define CACHE_N            64
+// Chave = hash do id (texto) + cont. Guarda as últimas CACHE_N por CACHE_VALIDADE_MS:
+// as cópias repetidas chegam em milissegundos, então 5 s é folga de sobra.
+#define CACHE_N            128
 #define CACHE_VALIDADE_MS  5000
-struct Visto { uint8_t id[6]; uint32_t cont; uint32_t ms; bool usado; };
+struct Visto { uint32_t idHash; uint32_t cont; uint32_t ms; bool usado; };
 Visto cache[CACHE_N];
 int cacheProx = 0;
 
-bool jaVisto(const Mensagem &m) {
-  uint32_t agora = millis();
+uint32_t hashTexto(const char *s) {           // FNV-1a, ignora maiúsc./minúsc.
+  uint32_t h = 2166136261u;
+  for (; *s; s++) { h ^= (uint8_t)tolower(*s); h *= 16777619u; }
+  return h;
+}
+
+bool jaVisto(const char *id, uint32_t cont) {
+  uint32_t agora = millis(), h = hashTexto(id);
   for (int i = 0; i < CACHE_N; i++) {
     if (cache[i].usado && agora - cache[i].ms < CACHE_VALIDADE_MS &&
-        cache[i].cont == m.cont && memcmp(cache[i].id, m.id, 6) == 0) return true;
+        cache[i].cont == cont && cache[i].idHash == h) return true;
   }
-  memcpy(cache[cacheProx].id, m.id, 6);
-  cache[cacheProx].cont = m.cont;
-  cache[cacheProx].ms = agora;
-  cache[cacheProx].usado = true;
+  cache[cacheProx] = {h, cont, agora, true};
   cacheProx = (cacheProx + 1) % CACHE_N;
   return false;
 }
@@ -62,7 +112,7 @@ bool jaVisto(const Mensagem &m) {
 QueueHandle_t fila;   // o callback só enfileira; a decisão e o envio ficam no loop()
 volatile uint32_t recebidas = 0, descartadas = 0, txOk = 0, txErro = 0;
 volatile int ultimoStatus = -1;
-uint32_t repassadas = 0, duplicadas = 0, saltosEsgotados = 0;
+uint32_t repassadas = 0, duplicadas = 0, saltosEsgotados = 0, invalidas = 0;
 uint32_t ledApagarEm = 0;
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -70,11 +120,13 @@ void aoReceber(const esp_now_recv_info_t *info, const uint8_t *dados, int len) {
 #else
 void aoReceber(const uint8_t *mac, const uint8_t *dados, int len) {
 #endif
-  if (len != sizeof(Mensagem)) { descartadas++; return; }
-  Mensagem m;
-  memcpy(&m, dados, sizeof(m));
+  if (len <= 0 || len > TAM_MAX) { descartadas++; return; }
+  Pacote p;
+  p.len = len;
+  memcpy(p.txt, dados, len);
+  p.txt[len] = '\0';
   recebidas++;
-  if (xQueueSend(fila, &m, 0) != pdTRUE) descartadas++;
+  if (xQueueSend(fila, &p, 0) != pdTRUE) descartadas++;
 }
 
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 0)
@@ -89,7 +141,8 @@ void aoEnviar(const uint8_t *mac, esp_now_send_status_t status) {
 void setup() {
   Serial.begin(115200);
   pinMode(PINO_LED, OUTPUT);
-  fila = xQueueCreate(32, sizeof(Mensagem));
+  pinMode(PINO_LED_EXT, OUTPUT);
+  fila = xQueueCreate(16, sizeof(Pacote));
   randomSeed(esp_random());
 
   WiFi.mode(WIFI_STA);
@@ -115,29 +168,42 @@ void setup() {
 
   uint8_t meu[6];
   esp_read_mac(meu, ESP_MAC_WIFI_STA);
-  Serial.printf("\nREPETIDOR (flooding) pronto. Meu MAC: %02X:%02X:%02X:%02X:%02X:%02X (canal %d, max %d saltos)\n",
+  Serial.printf("\nREPETIDOR (flooding, JSON) pronto. Meu MAC: %02X:%02X:%02X:%02X:%02X:%02X (canal %d, max %d saltos)\n",
                 meu[0], meu[1], meu[2], meu[3], meu[4], meu[5], CANAL_ESPNOW, MAX_SALTOS);
 }
 
 void loop() {
-  Mensagem m;
-  while (xQueueReceive(fila, &m, 0) == pdTRUE) {
-    if (jaVisto(m))          { duplicadas++;      continue; }
-    if (m.hop >= MAX_SALTOS) { saltosEsgotados++; continue; }
+  cuidarLedExterno();
+  Pacote p;
+  while (xQueueReceive(fila, &p, 0) == pdTRUE) {
+    JsonDocument doc;
+    if (p.txt[0] != '{' || deserializeJson(doc, p.txt) ||
+        !doc["id"].is<const char *>() || doc["cont"].isNull()) { invalidas++; continue; }
 
-    m.hop++;  // mais um salto
+    const char *id = doc["id"];
+    uint32_t cont  = doc["cont"].as<uint32_t>();
+    int hop        = doc["hop"] | 0;
+
+    if (jaVisto(id, cont))  { duplicadas++;      continue; }
+    if (hop >= MAX_SALTOS)  { saltosEsgotados++; continue; }
+    ledExterno(2);   // recebeu mensagem nova
+
+    doc["hop"] = hop + 1;   // mais um salto (o resto da mensagem não muda)
+    char out[TAM_MAX + 1];
+    if (measureJson(doc) > TAM_MAX) { invalidas++; continue; }
+    size_t n = serializeJson(doc, out, sizeof(out));
+
     // Espera aleatória curta: se houver vários repetidores, eles não
     // retransmitem todos no mesmo instante (o que causaria colisão).
     delay(random(1, 8));
-    esp_now_send(MAC_BROADCAST, (uint8_t *)&m, sizeof(m));
+    esp_now_send(MAC_BROADCAST, (uint8_t *)out, n);
     repassadas++;
+    ledExterno(1);   // enviou (retransmitiu)
 
-    if (m.cont % 50 == 0 || m.cont < 5) {
-      Serial.printf("repassada %02X:%02X:%02X:%02X:%02X:%02X cont=%lu hop=%u | rx=%lu repass=%lu dup=%lu esgot=%lu desc=%lu tx ok=%lu erro=%lu\n",
-                    m.id[0], m.id[1], m.id[2], m.id[3], m.id[4], m.id[5],
-                    (unsigned long)m.cont, m.hop, (unsigned long)recebidas,
-                    (unsigned long)repassadas, (unsigned long)duplicadas,
-                    (unsigned long)saltosEsgotados, (unsigned long)descartadas,
+    if (cont % 50 == 0 || cont < 5) {
+      Serial.printf("repassada %s | rx=%lu repass=%lu dup=%lu esgot=%lu invalid=%lu desc=%lu tx ok=%lu erro=%lu\n",
+                    out, (unsigned long)recebidas, (unsigned long)repassadas, (unsigned long)duplicadas,
+                    (unsigned long)saltosEsgotados, (unsigned long)invalidas, (unsigned long)descartadas,
                     (unsigned long)txOk, (unsigned long)txErro);
     }
   }

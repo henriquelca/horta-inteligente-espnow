@@ -41,6 +41,50 @@
 
 const char *TOPICO_STATUS = "cps/" EQUIPE "/gateway/status";
 
+// ------------- LED EXTERNO: 1 piscada = ENVIOU, 2 piscadas = RECEBEU -------------
+// Ligação: GPIO 23 -> resistor 220~330 ohm -> perna longa (+) do LED; perna curta (-) no GND.
+// Não bloqueia: os padrões entram numa fila curta e são tocados no loop(). Se chegar
+// mensagem mais rápido do que dá para piscar (ex.: teste de estresse), o excesso é ignorado.
+#define PINO_LED_EXT   23
+#define EXT_ON_MS      80     // tempo aceso de cada piscada
+#define EXT_OFF_MS     150    // intervalo entre as piscadas de um mesmo padrão
+#define EXT_PAUSA_MS   400    // pausa depois de cada padrão (separa "1" de "2")
+#define EXT_FILA       4
+uint8_t  extFila[EXT_FILA];
+uint8_t  extIni = 0, extQtd = 0, extRestam = 0;
+bool     extAceso = false, extOcupado = false;
+uint32_t extProx = 0;
+
+void ledExterno(uint8_t vezes) {        // chame só a partir do loop()
+  if (extQtd >= EXT_FILA) return;       // fila cheia: ignora
+  extFila[(extIni + extQtd) % EXT_FILA] = vezes;
+  extQtd++;
+}
+
+void cuidarLedExterno() {
+  uint32_t agora = millis();
+  if (extOcupado && (int32_t)(agora - extProx) < 0) return;
+  if (extAceso) {                        // fim do "aceso"
+    digitalWrite(PINO_LED_EXT, LOW);
+    extAceso = false;
+    extRestam--;
+    extProx = agora + (extRestam ? EXT_OFF_MS : EXT_PAUSA_MS);
+    return;
+  }
+  if (!extRestam) {                      // padrão anterior terminou
+    extOcupado = false;
+    if (!extQtd) return;
+    extRestam = extFila[extIni];
+    extIni = (extIni + 1) % EXT_FILA;
+    extQtd--;
+    extOcupado = true;
+  }
+  digitalWrite(PINO_LED_EXT, HIGH);
+  extAceso = true;
+  extProx = agora + EXT_ON_MS;
+}
+// ----------------------------------------------------------------------------------
+
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
 String clientId;
@@ -103,6 +147,8 @@ void processarLinha(char *s) {
     return;
   }
 
+  ledExterno(2);   // recebeu mensagem válida do A pela UART
+
   String topico = String("cps/") + EQUIPE + "/sensor/" + doc["id"].as<const char *>();
   char payload[320];
   serializeJson(doc, payload, sizeof(payload));
@@ -110,6 +156,7 @@ void processarLinha(char *s) {
   if (!mqtt.connected()) { perdidasSemConexao++; return; }
   if (mqtt.publish(topico.c_str(), payload)) {
     publicadas++;
+    ledExterno(1);   // enviou (publicou no broker)
     if (publicadas % 50 == 1) Serial.printf("[MQTT] #%lu %s %s\n", (unsigned long)publicadas, topico.c_str(), payload);
   } else {
     perdidasSemConexao++;
@@ -137,6 +184,7 @@ void setup() {
   Serial2.setRxBufferSize(4096);   // segura as mensagens enquanto reconecta
   Serial2.begin(BAUD_UART, SERIAL_8N1, RX2, TX2);
   pinMode(PINO_LED, OUTPUT);
+  pinMode(PINO_LED_EXT, OUTPUT);
 
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -155,6 +203,7 @@ void setup() {
 }
 
 void loop() {
+  cuidarLedExterno();
   cuidarWifi();
   cuidarMqtt();
   mqtt.loop();
