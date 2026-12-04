@@ -1,5 +1,12 @@
 # AV3 – Horta Inteligente: Rede IoT com ESP-NOW + MQTT + Node-RED
 
+> ⚠️ **Em atualização para o PDF 262 (turma 62, grupo 1, nó `62-1`).** Os firmwares já seguem o PDF novo:
+> `firmware/01_no` (nó sensor + repetidor do mesh; repetidor = `TEM_SENSOR 0`), `02_gateway_B_espnow`
+> (recebe a struct e manda JSON pela serial) e `03_gateway_A_mqtt` (Wi-Fi + MQTT, tópico `cps/62-1/sensor/<id>`).
+> Pacote: `struct { char id[5]; int timestamp; float temperatura; float umidade; }` (20 bytes; na horta:
+> temperatura = luz %, umidade = altura cm). O Monitor Serial substitui o LCD.
+> **O restante deste README e o flow do Node-RED ainda descrevem o formato antigo e serão atualizados.**
+
 ```
  [Sensor 1] ))) broadcast )))  [Repetidor 1] ))) broadcast )))
  [Sensor 2] )))   ESP-NOW  )))  [Repetidor 2] )))   ESP-NOW  )))  [ESP32 A] ==UART2==> [ESP32 B] --Wi-Fi/MQTT--> Broker --> Node-RED
@@ -35,11 +42,25 @@ calculado pelo Node-RED e pelo `calcular_pdr.py`.
 - Placa: **ESP32 Arduino (Espressif)** → **DOIT ESP32 DEVKIT V1**. Funciona com core 2.x e 3.x (testado no 3.3.11).
 - Bibliotecas: **PubSubClient** (Nick O'Leary), **ArduinoJson** 7.x (Benoit Blanchon), **DHT sensor library** + **Adafruit Unified Sensor** (só se usar DHT22).
 
-## 2. MACs: não precisa configurar
-Não precisa preencher MAC em nenhum firmware: é só gravar o firmware certo em cada placa.
-Cada placa imprime o próprio MAC no Monitor Serial (115200) ao ligar. Anotar esse MAC e
-etiquetar as placas é opcional, mas ajuda a reconhecer o `id` (sensor) e o `rep` (quem entregou)
-no painel.
+## 2. Formato da mensagem e mesh da turma
+A mensagem trafega no ESP-NOW como **texto JSON**, no formato do exemplo do PDF (item 3.1):
+```
+{"id":"88:57:21:8E:10:F0","cont":144,"v1":32.40,"v2":55.50,"hop":0}
+```
+`id` = MAC do sensor de origem, `cont` = contador, `v1`/`v2` = leituras, `hop` = saltos. Texto (e não
+struct binária) para que **qualquer equipe** consiga ler e repassar, sem depender de tipos em C.
+Para o mesh da turma funcionar, todas as equipes precisam usar **esse formato e o canal 1**.
+
+- **Repetidor:** repassa mensagens de **qualquer equipe** (só exige JSON com `id` e `cont`), soma 1 no
+  `hop` e mantém o resto, inclusive campos extras. Pacotes que não são JSON são descartados.
+- **Gateway A:** só fica com os **sensores da nossa equipe**, pela lista `IDS_DA_EQUIPE` (compara o
+  começo do `id`). As mensagens das outras equipes ele ignora (os nossos repetidores já as repassam).
+  **Trocou a placa do sensor?** O MAC muda: pegue o novo no Monitor Serial do sensor (`SENSOR pronto.
+  Meu MAC (id): ...`) e atualize `IDS_DA_EQUIPE` no Gateway A. `{ nullptr }` aceita todos (para depurar).
+- O Gateway A repassa ao B o texto **bruto**, como chegou. Com `#define ANEXAR_RSSI 1` ele acrescenta
+  `rep` (quem entregou) e `rssi` (sinal do último salto), úteis no teste de alcance.
+
+Repetidor e Gateway A podem ser qualquer placa: ninguém precisa saber o MAC deles.
 
 **Teste de alcance do repetidor:** com o sensor perto, o Gateway A ouve o sensor direto e o
 repetidor fica de fora do caminho. Para obrigar as mensagens a passarem pelo repetidor, grave o

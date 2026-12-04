@@ -81,13 +81,13 @@ TPL_TABELA = r"""<div class="cps-wrap">
   <tr><th>Sensor (MAC)</th><th>Luz (%)<br><small>v1</small></th><th>Altura (cm)<br><small>v2</small></th><th>Cresceu (cm)</th>
       <th>Contador</th><th>Hop</th><th>RSSI</th><th>Recebidas / Esperadas</th><th>PDR</th><th>Última msg</th></tr>
   <tr ng-repeat="s in msg.payload" ng-class="{'cps-velho': s.idade > 10}">
-    <td><b>{{s.id}}</b><br><small>via {{s.rep}}</small></td>
+    <td><b>{{s.id}}</b><br><small ng-if="s.rep">via {{s.rep}}</small></td>
     <td class="cps-num">{{s.v1 === null ? '—' : (s.v1 | number:1)}}</td>
     <td class="cps-num">{{s.v2 === null ? '—' : (s.v2 | number:1)}}</td>
     <td class="cps-num">{{s.crescimento === null ? '—' : ((s.crescimento >= 0 ? '+' : '') + (s.crescimento | number:1))}}</td>
     <td class="cps-num">{{s.ultimoCont}}</td>
     <td class="cps-num">{{s.hop}}</td>
-    <td class="cps-num">{{s.rssi}} dBm</td>
+    <td class="cps-num">{{s.rssi === undefined || s.rssi === null ? '—' : s.rssi + ' dBm'}}</td>
     <td class="cps-num">{{s.recebidas}} / {{s.esperadas}}</td>
     <td class="cps-num"><b>{{s.pdr | number:1}}%</b></td>
     <td>{{s.hora}}<br><small>há {{s.idade}} s</small></td>

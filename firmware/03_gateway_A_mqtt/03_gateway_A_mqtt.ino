@@ -1,19 +1,22 @@
 /*
- * 04 - GATEWAY, ESP32 "B" (Bridge Internet: Wi-Fi + MQTT)
- * --------------------------------------------------------
- * Lê as linhas JSON vindas do ESP32 "A" pela UART2 (GPIO 16 RX / 17 TX,
- * 115200) e publica cada uma imediatamente em:
- *     cps/<EQUIPE>/sensor/<id_do_sensor>
+ * 03 - GATEWAY, ESP32 "A" (Módulo MQTT: Wi-Fi + MQTT)  -  HORTA INTELIGENTE, turma 62, grupo 1
+ * --------------------------------------------------------------------------------------------
+ * Lê as linhas JSON vindas do ESP32 "B" (ESP-NOW) pela UART2 (GPIO 16 RX / 17 TX,
+ * 115200) e publica cada uma imediatamente no broker MQTT, em formato JSON, em:
+ *     cps/<EQUIPE>/sensor/<id_do_no>        ex.: cps/62-1/sensor/62-1
+ *     {"id":"62-1","timestamp":123456,"luz":63.4,"altura":17.2,"rssi":-61}
  *
- * - Ignora linhas que não começam com '{' (lixo de boot do ESP32 "A").
+ * - Ignora linhas que não começam com '{' (lixo de boot do ESP32 "B").
  * - Valida e reserializa o JSON com a biblioteca ArduinoJson (v7).
  * - Last Will and Testament em cps/<EQUIPE>/gateway/status:
  *     ao conectar publica "online" (retido); se cair, o broker publica "offline".
  * - Reconecta Wi-Fi e MQTT automaticamente.
  *
- * LED (GPIO 2):  aceso fixo     = Wi-Fi e MQTT conectados
+ * LED_CONEXAO (GPIO 19) e LED azul (GPIO 2):
+ *                aceso fixo     = Wi-Fi e MQTT conectados
  *                pisca rápido   = sem Wi-Fi
  *                pisca devagar  = Wi-Fi ok, sem MQTT
+ * LED_TX (GPIO 23): 2 piscadas = recebeu JSON do B; 1 piscada = publicou no broker.
  *
  * Bibliotecas (Gerenciador de Bibliotecas da IDE):
  *   - PubSubClient (Nick O'Leary)
@@ -25,7 +28,7 @@
 #include <esp_mac.h>
 
 // ===================== CONFIGURAÇÃO DA EQUIPE =====================
-#define EQUIPE        "equipeX"            // ex.: "equipe3"
+#define EQUIPE        "62-1"               // turma 62, grupo 1 (vai no tópico MQTT)
 #define WIFI_SSID     "NOME_DA_REDE"
 #define WIFI_SENHA    "SENHA_DA_REDE"
 #define MQTT_SERVIDOR "broker.hivemq.com"  // ou o IP do seu Mosquitto
@@ -35,6 +38,7 @@
 // ==================================================================
 
 #define PINO_LED   2
+#define PINO_LED_CONEXAO  19
 #define RX2        16
 #define TX2        17
 #define BAUD_UART  115200
@@ -126,9 +130,11 @@ void cuidarMqtt() {
 // ----------------------------- LED -----------------------------
 void cuidarLed() {
   bool wifiOk = WiFi.status() == WL_CONNECTED;
-  if (wifiOk && mqtt.connected()) { digitalWrite(PINO_LED, HIGH); return; }
-  uint32_t periodo = wifiOk ? 500 : 100;
-  digitalWrite(PINO_LED, (millis() / periodo) % 2);
+  bool estado;
+  if (wifiOk && mqtt.connected()) estado = HIGH;
+  else estado = (millis() / (wifiOk ? 500 : 100)) % 2;
+  digitalWrite(PINO_LED, estado);
+  digitalWrite(PINO_LED_CONEXAO, estado);
 }
 
 // ------------------- processamento de uma linha -------------------
@@ -147,7 +153,7 @@ void processarLinha(char *s) {
     return;
   }
 
-  ledExterno(2);   // recebeu mensagem válida do A pela UART
+  ledExterno(2);   // recebeu mensagem válida do B pela UART
 
   String topico = String("cps/") + EQUIPE + "/sensor/" + doc["id"].as<const char *>();
   char payload[320];
@@ -184,6 +190,7 @@ void setup() {
   Serial2.setRxBufferSize(4096);   // segura as mensagens enquanto reconecta
   Serial2.begin(BAUD_UART, SERIAL_8N1, RX2, TX2);
   pinMode(PINO_LED, OUTPUT);
+  pinMode(PINO_LED_CONEXAO, OUTPUT);
   pinMode(PINO_LED_EXT, OUTPUT);
 
   uint8_t mac[6];
@@ -199,7 +206,7 @@ void setup() {
   mqtt.setKeepAlive(15);
   mqtt.setSocketTimeout(5);
 
-  Serial.printf("\nGATEWAY B. Status em %s, dados em cps/%s/sensor/<id>\n", TOPICO_STATUS, EQUIPE);
+  Serial.printf("\nGATEWAY A (MQTT). Status em %s, dados em cps/%s/sensor/<id>\n", TOPICO_STATUS, EQUIPE);
 }
 
 void loop() {
